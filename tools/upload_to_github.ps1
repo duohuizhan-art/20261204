@@ -25,11 +25,19 @@
 .PARAMETER SourceDir
     本地项目目录，默认本脚本所在目录
 
+.PARAMETER IncludeCalendar
+    同时上传 docs/ipo.ics。默认**不**上传：该文件由 GitHub Actions 生成并提交，
+    本地版本的 DTSTAMP 与 CI 不同，反复覆盖会让工作流每次再提交一次。
+    只有首次建仓想要一份初始日历时才用它。
+
 .EXAMPLE
     .\upload_to_github.ps1 -Token "github_pat_xxx"
 
 .EXAMPLE
     .\upload_to_github.ps1 -Token $env:MY_PAT -Owner duohuizhan-art -Repo 20261204
+
+.EXAMPLE
+    .\upload_to_github.ps1 -Token "ghp_xxx" -IncludeCalendar   # 首次建仓，带上 ipo.ics
 #>
 [CmdletBinding()]
 param(
@@ -38,7 +46,8 @@ param(
     [string]$Repo = '20261204',
     [string]$Branch = 'main',
     [string]$SourceDir = '',
-    [string]$Message = 'feat: A 股打新 ICS 日历'
+    [string]$Message = 'feat: A 股打新 ICS 日历',
+    [switch]$IncludeCalendar
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +62,10 @@ if (-not (Test-Path -LiteralPath $SourceDir)) {
 }
 $SourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
 
-# 要上传的文件（相对路径，顺序有意义：先传内容，workflow 放后面）
+# 要上传的文件（相对路径，顺序有意义：先传内容，workflow 放后面）。
+# 注意：默认不传 docs/ipo.ics —— 它是 CI 的产物，本地版本 DTSTAMP 与 CI 不同，
+# 每次覆盖会让工作流再提交一次，形成提交空转。首次建仓需要初始日历时加
+# -IncludeCalendar。
 $Files = @(
     'requirements.txt',
     '.gitignore',
@@ -63,9 +75,10 @@ $Files = @(
     'tests/renamed_columns.csv',
     'tools/README.md',
     'tools/upload_to_github.ps1',
-    'docs/ipo.ics',
     '.github/workflows/update-ipo-calendar.yml'
 )
+
+if ($IncludeCalendar) { $Files += 'docs/ipo.ics' }
 
 $Headers = @{
     Authorization            = "Bearer $Token"
