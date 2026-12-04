@@ -59,8 +59,25 @@ classic token(`ghp_` 开头)至少需要:
 1. `GET /repos/{owner}/{repo}` 确认仓库可访问、令牌有 push 权限
 2. 逐个文件 `PUT /repos/{owner}/{repo}/contents/{path}`
    - 已存在 → 先 `GET` 取 `sha` 再带 `sha` 更新(幂等,可反复跑)
+   - 内容未变（本地 git blob SHA1 == 远端 sha）→ **跳过**,不产生空提交
    - 空仓库首次提交 → 自动去掉 `branch` 参数重试
 3. 回读 `raw.githubusercontent.com/<owner>/<repo>/<branch>/docs/ipo.ics`,校验 HTTP 200 且首行为 `BEGIN:VCALENDAR`
+
+### 为什么不传 `docs/ipo.ics`
+
+该文件是 **GitHub Actions 的产物**。本地生成的和 CI 生成的 `DTSTAMP` 不同,内容永远「有差异」,于是:
+
+```
+本地推送 → 覆盖 CI 版本 → 工作流再提交一次 → 下次本地推送又覆盖 …
+```
+
+形成永远停不下来的提交空转。所以默认排除它,让 CI 独占。只有**首次建仓**想立刻有一份可用的日历时,才加 `-IncludeCalendar`。
+
+```powershell
+.\tools\upload_to_github.ps1 -Token "ghp_xxx" -IncludeCalendar
+```
+
+平时改代码**不要**带这个开关,推完等 Actions 跑一遍(约 1~2 分钟)日历就更新了。
 
 ### 已知的两个 PowerShell 5.1 坑(脚本已处理)
 
