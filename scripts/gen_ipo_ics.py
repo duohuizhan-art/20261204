@@ -7,14 +7,15 @@
 默认 **同花顺** ``stock_ipo_ths``（数据中心 · 新股申购与中签），
 可选 **东方财富** ``stock_xgsglb_em``（``--source em``）。
 
-每只新股最多产出三类事件，时间统一按 ``Asia/Shanghai`` 解释：
+每只新股最多产出三类事件，时间统一按 ``Asia/Shanghai`` 解释。
+**默认只生成「申购」**，缴款/上市需要用 ``--kinds`` 显式开启：
 
 ==============  ==================================  ==============================
 事件            时间                                标题示例
 ==============  ==================================  ==============================
 申购（T 日）    申购日 09:30-15:00                  ``新股申购 301234 某某股份``
-缴款（T+2）     缴款日 09:00-16:00                  ``新股缴款 301234 某某股份``
-上市            上市日（全天）                      ``新股上市 301234 某某股份``
+缴款（T+2）     缴款日 09:00-16:00（默认关闭）        ``新股缴款 301234 某某股份``
+上市            上市日全天（默认关闭）               ``新股上市 301234 某某股份``
 ==============  ==================================  ==============================
 
 用法
@@ -81,6 +82,10 @@ KINDS: dict[str, str] = {
     "listing": "上市",
 }
 KIND_SORT = {"subscription": 0, "payment": 1, "listing": 2}
+
+#: 默认只生成申购事件。缴款/上市需要 --kinds 显式开启，
+#: 例如：--kinds subscription,payment,listing
+DEFAULT_KINDS = "subscription"
 
 #: 数据源配置：函数名、默认 symbol、可选 symbol、展示名
 SOURCES: dict[str, dict[str, Any]] = {
@@ -947,14 +952,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--kinds",
-        default="subscription,payment,listing",
-        help="要生成的事件类型，逗号分隔（subscription,payment,listing）",
+        default=DEFAULT_KINDS,
+        help=(
+            "要生成的事件类型，逗号分隔（subscription,payment,listing）。"
+            "默认只有 subscription；想看缴款/上市就写 subscription,payment,listing"
+        ),
     )
     parser.add_argument("--past-days", type=int, default=30, help="保留多少天前的事件")
     parser.add_argument("--future-days", type=int, default=180, help="保留多少天后的事件")
     parser.add_argument("--tz", default=DEFAULT_TZ, help="时区，默认 Asia/Shanghai")
     parser.add_argument("--cal-name", default="A股打新日历", help="日历名称")
-    parser.add_argument("--cal-desc", default="新股申购、缴款、上市提醒", help="日历描述")
+    parser.add_argument("--cal-desc", default="新股申购提醒", help="日历描述")
     parser.add_argument("--from-csv", type=Path, help="从本地 CSV 读取（离线调试）")
     parser.add_argument("--save-csv", type=Path, help="把原始数据另存为 CSV")
     parser.add_argument("--dump-columns", action="store_true", help="打印列名映射后退出")
