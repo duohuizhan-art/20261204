@@ -4,7 +4,8 @@
 
 数据源
 ------
-AKShare 的 ``stock_xgsglb_em``（东方财富「新股申购与中签查询」）。
+默认 **同花顺** ``stock_ipo_ths``（数据中心 · 新股申购与中签），
+可选 **东方财富** ``stock_xgsglb_em``（``--source em``）。
 
 每只新股最多产出三类事件，时间统一按 ``Asia/Shanghai`` 解释：
 
@@ -21,14 +22,27 @@ AKShare 的 ``stock_xgsglb_em``（东方财富「新股申购与中签查询」�
 ::
 
     python scripts/gen_ipo_ics.py --output docs/ipo.ics
-    python scripts/gen_ipo_ics.py --dump-columns           # 只诊断列名映射
-    python scripts/gen_ipo_ics.py --from-csv raw.csv       # 用离线快照调试
-    python scripts/gen_ipo_ics.py --save-csv raw.csv       # 顺手保存原始数据
+    python scripts/gen_ipo_ics.py --source em            # 换回东方财富
+    python scripts/gen_ipo_ics.py --dump-columns         # 只诊断列名映射
+    python scripts/gen_ipo_ics.py --from-csv raw.csv     # 用离线快照调试
+    python scripts/gen_ipo_ics.py --save-csv raw.csv     # 顺手保存原始数据
+
+两个数据源的差异（已在下文逐一处理）
+------------------------------------
+同花顺
+    * 只有最近约 50 条（东财是 4000+ 条含历史），窗口够用但没有历史；
+    * 所有字段都是 **字符串**，缺失值是 ``"-"``；
+    * 日期格式 **不带年份**（``12-10 周四``），靠星期几 + 就近原则推年份；
+    * 单位写在列名里（``发行总数（万股）``、``中签率（%）``），按列名自动识别；
+    * **没有「中签公布日」**，缴款日缺失时无法回退（东财可以）。
+
+东方财富
+    * 字段齐全、含 ``中签号公布日`` 可做缴款日回退；
+    * 数值单位不统一（``网上发行`` 是股、``发行总数`` 是万股）。
 
 设计要点
 --------
-* **列名兼容**：先按归一化后的完全匹配，再按包含关系兜底；东财/akshare 改字段名
-  （``中签公布日期`` → ``中签号公布日`` 之类）时只需在 ``COLUMN_ALIASES`` 补别名。
+* **列名兼容**：归一化后精确匹配，再按包含关系兜底；已占用的列不重复分配。
 * **时区**：``zoneinfo`` 优先；Windows 未装 ``tzdata`` 时退化为固定 ``+08:00``
   （中国自 1991 年起无夏令时，二者等价）。
 * **RFC 5545**：按 UTF-8 字节在 75 字节处折行，不会把中文切成乱码；文本转义
@@ -44,7 +58,7 @@ import math
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -68,9 +82,29 @@ KINDS: dict[str, str] = {
 }
 KIND_SORT = {"subscription": 0, "payment": 1, "listing": 2}
 
+#: 数据源配置：函数名、默认 symbol、可选 symbol、展示名
+SOURCES: dict[str, dict[str, Any]] = {
+    "ths": {
+        "label": "同花顺",
+        "func": "stock_ipo_ths",
+        "symbol": "全部A股",
+        "choices": ("全部A股", "沪市主板", "深市主板", "创业板", "科创板", "京市主板"),
+    },
+    "em": {
+        "label": "东方财富",
+        "func": "stock_xgsglb_em",
+        "symbol": "全部股票",
+        "choices": ("全部股票", "沪市主板", "科创板", "深市主板", "创业板", "北交所"),
+    },
+}
+DEFAULT_SOURCE = "ths"
+
+#: 永远不当作日期/数值使用的列（同花顺的「中签号」是一整段 HTML 文本）
+IGNORE_COLUMNS = {"中签号", "中签号码", "中签结果"}
+
 #: 每个规范化字段的候选列名（按优先级排列）。
-#: 说明：akshare 1.20.x 的实测列名放在最前面；同时保留历史上出现过的写法，
-#: 以及 symbol="北交所" 分支（另一套 reportName）返回的写法。
+#: 说明：同花顺与东方财富的写法都收录；带单位的列名（如「发行总数（万股）」）
+#: 会在归一化时自动去掉括号内容，因此不需要单独列出。
 COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "code": ("股票代码", "证券代码", "代码", "带市场标识股票代码"),
     "name": ("股票简称", "证券简称", "简称", "股票名称", "名称"),
@@ -99,7 +133,9 @@ COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "winning_rate": ("中签率", "网上中签率"),
 }
 
-EMPTY_TOKENS = {"", "-", "--", "---", "nan", "nat", "none", "null", "待上市", "待定"}
+EMPTY_TOKENS = {
+    "", "-", "--", "---", "—", "/", "nan", "nat", "none", "null", "待上市", "待定",
+}
 
 # --------------------------------------------------------------------------- #
 # 时区
@@ -136,12 +172,20 @@ _PUNCT_RE = re.compile(r"[：:，,、_\-—/·.]+")
 
 
 def normalize_header(raw: Any) -> str:
-    """归一化列名：去掉括号注释、空白、标点，便于跨版本比对。"""
+    """归一化列名：去掉括号注释、空白、标点，便于跨源跨版本比对。
+
+    ``发行总数（万股）`` → ``发行总数``，``网上-发行数量`` → ``网上发行数量``。
+    """
     text = str(raw)
     text = _BRACKET_RE.sub("", text)
     text = _WS_RE.sub("", text)
     text = _PUNCT_RE.sub("", text)
     return text
+
+
+def is_ignored_column(col: Any) -> bool:
+    normalized = normalize_header(col)
+    return any(normalized == normalize_header(x) for x in IGNORE_COLUMNS)
 
 
 def resolve_columns(columns: Sequence[Any]) -> dict[str, Any]:
@@ -151,10 +195,13 @@ def resolve_columns(columns: Sequence[Any]) -> dict[str, Any]:
     1. 归一化后完全相等（最可靠）；
     2. 互相包含（``网上-发行数量`` ⊃ ``网上发行数量``），仅补未命中的字段。
 
-    已经被占用的列不会被二次分配，避免 ``申购代码`` 被误当作 ``股票代码``。
+    已经被占用的列不会被二次分配，避免 ``申购代码`` 被误当作 ``股票代码``；
+    ``IGNORE_COLUMNS`` 里的列（如 ``中签号`` 文本）永远不参与匹配。
     """
+    usable = [col for col in columns if not is_ignored_column(col)]
+
     norm_to_col: dict[str, Any] = {}
-    for col in columns:
+    for col in usable:
         norm_to_col.setdefault(normalize_header(col), col)
 
     mapping: dict[str, Any] = {}
@@ -176,7 +223,7 @@ def resolve_columns(columns: Sequence[Any]) -> dict[str, Any]:
             norm_alias = normalize_header(alias)
             if len(norm_alias) < 2:
                 continue
-            for col in columns:
+            for col in usable:
                 if col in used:
                     continue
                 norm_col = normalize_header(col)
@@ -206,6 +253,10 @@ def describe_mapping(columns: Sequence[Any], mapping: dict[str, Any]) -> str:
     if missing:
         lines.append("")
         lines.append(f"[warn] 关键字段缺失：{', '.join(missing)}")
+    ignored = [col for col in columns if is_ignored_column(col)]
+    if ignored:
+        lines.append("")
+        lines.append(f"[info] 已排除的非结构化列：{', '.join(map(str, ignored))}")
     return "\n".join(lines)
 
 
@@ -231,7 +282,7 @@ def as_float(value: Any) -> float | None:
     if isinstance(value, (int, float)):
         number = float(value)
         return None if math.isnan(number) or math.isinf(number) else number
-    text = as_text(value).replace(",", "")
+    text = as_text(value).replace(",", "").replace("%", "").replace("元", "")
     if not text:
         return None
     try:
@@ -240,11 +291,51 @@ def as_float(value: Any) -> float | None:
         return None
 
 
-_DATE_RE = re.compile(r"(\d{4})\s*[-/.年]?\s*(\d{1,2})\s*[-/.月]?\s*(\d{1,2})")
+_FULL_DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
+_COMPACT_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_MONTH_DAY_RE = re.compile(r"(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
+_WEEKDAY_RE = re.compile(r"(?:周|星期)([一二三四五六日天])")
+
+_WEEKDAY_INDEX = {
+    "一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6,
+}
 
 
-def parse_date(value: Any) -> date | None:
-    """把 ``2024-04-02`` / ``2024/4/2`` / ``20240402`` / ``2024年4月2日`` 等解析成 date。"""
+def _infer_year(month: int, day: int, weekday: int | None, ref: date) -> date | None:
+    """由「月-日（+星期几）」推断年份。
+
+    同花顺的日期形如 ``12-10 周四``：没有年份。做法是在 ref 年份附近 ±2 年内
+    找出所有候选日期，先用星期几过滤（几乎能唯一定年），再取离今天最近的一个。
+    """
+    best: tuple[int, date] | None = None
+    for delta_year in (0, -1, 1, -2, 2):
+        year = ref.year + delta_year
+        try:
+            candidate = date(year, month, day)
+        except ValueError:  # 2 月 29 日之类
+            continue
+        if weekday is not None and candidate.weekday() != weekday:
+            continue
+        distance = abs((candidate - ref).days)
+        if distance > 400:
+            continue
+        if best is None or distance < best[0]:
+            best = (distance, candidate)
+    if best is not None:
+        return best[1]
+
+    # 星期几对不上（数据源写错或跨年边界）时，放弃星期约束再试一次
+    if weekday is not None:
+        return _infer_year(month, day, None, ref)
+    return None
+
+
+def parse_date(value: Any, ref: date | None = None) -> date | None:
+    """解析多种日期写法。
+
+    支持：``2024-04-02`` / ``2024/4/2`` / ``20240402`` / ``2024年4月2日``
+    / ``12-10 周四`` / ``12-14``（后两种需按 ref 推断年份）。
+    """
     if value is None:
         return None
 
@@ -265,13 +356,30 @@ def parse_date(value: Any) -> date | None:
     if not text or text.lower() in EMPTY_TOKENS:
         return None
 
-    match = _DATE_RE.search(text)
-    if not match:
-        return None
-    try:
-        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    except ValueError:
-        return None
+    reference = ref or date.today()
+
+    full = _FULL_DATE_RE.search(text)
+    if full:
+        try:
+            return date(int(full.group(1)), int(full.group(2)), int(full.group(3)))
+        except ValueError:
+            return None
+
+    compact = _COMPACT_DATE_RE.match(text)
+    if compact:
+        try:
+            return date(int(compact.group(1)), int(compact.group(2)), int(compact.group(3)))
+        except ValueError:
+            return None
+
+    # 只有「月-日（+星期几）」，需要推断年份
+    month_day = _MONTH_DAY_RE.search(text)
+    if month_day:
+        weekday_match = _WEEKDAY_RE.search(text)
+        weekday = _WEEKDAY_INDEX.get(weekday_match.group(1)) if weekday_match else None
+        return _infer_year(int(month_day.group(1)), int(month_day.group(2)), weekday, reference)
+
+    return None
 
 
 def fmt_num(value: Any, digits: int = 2) -> str:
@@ -290,6 +398,27 @@ def iso(value: date | None) -> str:
     return value.isoformat() if value else "待定"
 
 
+def header_has(column: Any, needle: str) -> bool:
+    """列名是否包含某个单位标记（如「万股」「万元」「%」）。"""
+    return needle in str(column)
+
+
+def guess_market(code: str) -> str:
+    """数据源没给板块时，按代码前缀推断（仅用于描述展示）。"""
+    code = (code or "").strip()
+    if code.startswith(("688", "689", "787")):
+        return "科创板"
+    if code.startswith(("300", "301", "302")):
+        return "创业板"
+    if code.startswith("60"):
+        return "沪市主板"
+    if code.startswith("00"):
+        return "深市主板"
+    if code.startswith(("920", "8", "4")):
+        return "北交所"
+    return ""
+
+
 # --------------------------------------------------------------------------- #
 # 数据模型
 # --------------------------------------------------------------------------- #
@@ -297,7 +426,7 @@ def iso(value: date | None) -> str:
 
 @dataclass(frozen=True)
 class Ipo:
-    """一只新股的可日历化信息。"""
+    """一只新股的可日历化信息（数值已统一到规范单位）。"""
 
     code: str
     name: str
@@ -309,13 +438,13 @@ class Ipo:
     pay_date: date | None = None
     lottery_date: date | None = None
     listing_date: date | None = None
-    issue_total: float | None = None
-    online_total: float | None = None
-    online_upper: float | None = None
-    top_mv: float | None = None
+    issue_total: float | None = None  # 万股
+    online_total: float | None = None  # 万股
+    online_upper: float | None = None  # 股
+    top_mv: float | None = None  # 万元
     issue_pe: float | None = None
     industry_pe: float | None = None
-    winning_rate: float | None = None
+    winning_rate: float | None = None  # 百分数
 
     @property
     def label(self) -> str:
@@ -323,8 +452,23 @@ class Ipo:
 
     @property
     def effective_pay_date(self) -> date | None:
-        """缴款日：优先取显式缴款日期，否则用中签公布日（T+2 两者同日）。"""
+        """缴款日：优先显式缴款日期，否则用中签公布日（T+2 两者同日）。
+
+        同花顺没有「中签公布日」，所以这个回退只对东方财富生效。
+        """
         return self.pay_date or self.lottery_date
+
+    @property
+    def market(self) -> str:
+        # 优先级：有效板块 > 代码推断 > 交易所全称
+        # 东财的「板块」有时是「非科创板」这类无信息量的值，跳过它改用代码推断；
+        # 交易所给的是「深圳证券交易所」这种全称，不如代码推断出的「创业板」有用。
+        if self.board and self.board not in {"非科创板", "非主板", "其他"}:
+            return self.board
+        guessed = guess_market(self.code)
+        if guessed:
+            return guessed
+        return self.exchange
 
 
 @dataclass(frozen=True)
@@ -344,12 +488,25 @@ class CalEvent:
         return (self.day, KIND_SORT.get(self.kind, 9), self.ipo.code)
 
 
-def build_ipos(rows: Iterable[dict[str, Any]], mapping: dict[str, Any]) -> list[Ipo]:
-    """把原始行转换成 Ipo 列表（去重、剔除无代码/无名称的行）。"""
+def build_ipos(
+    rows: Iterable[dict[str, Any]],
+    mapping: dict[str, Any],
+    ref: date | None = None,
+) -> list[Ipo]:
+    """把原始行转换成 Ipo 列表（去重、剔除无代码/无名称的行）。
+
+    同时处理两个数据源的单位差异：
+    * ``网上发行``：东财是「股」，同花顺列名带（万股）→ 统一成 **万股**；
+    * ``申购上限``：东财是「股」，同花顺列名带（万股）→ 统一成 **股**。
+    """
+    reference = ref or date.today()
 
     def cell(row: dict[str, Any], field: str) -> Any:
         col = mapping.get(field)
         return None if col is None else row.get(col)
+
+    online_total_col = mapping.get("online_total")
+    online_upper_col = mapping.get("online_upper")
 
     result: list[Ipo] = []
     seen: set[tuple[str, date | None]] = set()
@@ -360,6 +517,15 @@ def build_ipos(rows: Iterable[dict[str, Any]], mapping: dict[str, Any]) -> list[
         if not code and not name:
             continue
 
+        # ---- 单位归一化 ----
+        online_total = as_float(cell(row, "online_total"))
+        if online_total is not None and not header_has(online_total_col, "万股"):
+            online_total /= 10000.0  # 股 → 万股
+
+        online_upper = as_float(cell(row, "online_upper"))
+        if online_upper is not None and header_has(online_upper_col, "万股"):
+            online_upper *= 10000.0  # 万股 → 股
+
         ipo = Ipo(
             code=code or as_text(cell(row, "sub_code")),
             name=name,
@@ -367,13 +533,13 @@ def build_ipos(rows: Iterable[dict[str, Any]], mapping: dict[str, Any]) -> list[
             exchange=as_text(cell(row, "exchange")),
             board=as_text(cell(row, "board")),
             price=as_float(cell(row, "price")),
-            sub_date=parse_date(cell(row, "sub_date")),
-            pay_date=parse_date(cell(row, "pay_date")),
-            lottery_date=parse_date(cell(row, "lottery_date")),
-            listing_date=parse_date(cell(row, "listing_date")),
+            sub_date=parse_date(cell(row, "sub_date"), reference),
+            pay_date=parse_date(cell(row, "pay_date"), reference),
+            lottery_date=parse_date(cell(row, "lottery_date"), reference),
+            listing_date=parse_date(cell(row, "listing_date"), reference),
             issue_total=as_float(cell(row, "issue_total")),
-            online_total=as_float(cell(row, "online_total")),
-            online_upper=as_float(cell(row, "online_upper")),
+            online_total=online_total,
+            online_upper=online_upper,
             top_mv=as_float(cell(row, "top_mv")),
             issue_pe=as_float(cell(row, "issue_pe")),
             industry_pe=as_float(cell(row, "industry_pe")),
@@ -387,6 +553,60 @@ def build_ipos(rows: Iterable[dict[str, Any]], mapping: dict[str, Any]) -> list[
         result.append(ipo)
 
     return result
+
+
+#: 补缺时允许从备用数据源继承的字段（只在主数据源为空时生效）
+SUPPLEMENT_FIELDS = (
+    "sub_code",
+    "exchange",
+    "board",
+    "price",
+    "pay_date",
+    "lottery_date",
+    "listing_date",
+    "issue_total",
+    "online_total",
+    "online_upper",
+    "top_mv",
+    "issue_pe",
+    "industry_pe",
+    "winning_rate",
+)
+
+
+def supplement_ipos(primary: list[Ipo], extra: list[Ipo]) -> tuple[list[Ipo], int]:
+    """用备用数据源补齐主数据源的空字段。
+
+    典型场景：同花顺的 ``中签缴款日期`` 常为 ``-``，且没有「中签公布日」可回退，
+    北交所新股会因此丢掉缴款提醒；东财有 ``中签号公布日``，正好补上。
+
+    只填空，不覆盖——主数据源已有的值永远优先。返回 (新列表, 被补过的股票数)。
+    """
+    by_code = {ipo.code: ipo for ipo in extra if ipo.code}
+    patched = 0
+    result: list[Ipo] = []
+
+    for ipo in primary:
+        donor = by_code.get(ipo.code)
+        if donor is None:
+            result.append(ipo)
+            continue
+
+        updates: dict[str, Any] = {}
+        for field in SUPPLEMENT_FIELDS:
+            current = getattr(ipo, field)
+            if current is None or current == "":
+                candidate = getattr(donor, field)
+                if candidate is not None and candidate != "":
+                    updates[field] = candidate
+
+        if updates:
+            patched += 1
+            result.append(replace(ipo, **updates))
+        else:
+            result.append(ipo)
+
+    return result, patched
 
 
 # --------------------------------------------------------------------------- #
@@ -436,8 +656,8 @@ def event_description(event: CalEvent) -> str:
 
     if ipo.sub_code and ipo.sub_code != ipo.code:
         lines.append(f"申购代码：{ipo.sub_code}")
-    if ipo.board or ipo.exchange:
-        lines.append(f"板块：{ipo.board or ipo.exchange}")
+    if ipo.market:
+        lines.append(f"板块：{ipo.market}")
     if ipo.price is not None:
         lines.append(f"发行价格：{fmt_num(ipo.price)} 元/股")
     if ipo.issue_pe is not None:
@@ -451,7 +671,7 @@ def event_description(event: CalEvent) -> str:
     if ipo.issue_total is not None:
         lines.append(f"发行总数：{fmt_num(ipo.issue_total)} 万股")
     if ipo.online_total is not None:
-        lines.append(f"网上发行：{fmt_num(ipo.online_total / 10000)} 万股")
+        lines.append(f"网上发行：{fmt_num(ipo.online_total)} 万股")
     if ipo.winning_rate is not None:
         lines.append(f"中签率：{fmt_num(ipo.winning_rate, 4)} %")
 
@@ -464,7 +684,7 @@ def event_description(event: CalEvent) -> str:
 
     if event.kind == "payment":
         lines.append("提示：请在 16:00 前保证资金账户余额充足，否则视为放弃认购。")
-    lines.append("数据来源：AKShare · 东方财富「新股申购与中签查询」")
+    lines.append("数据来源：AKShare · 同花顺「新股申购与中签」")
 
     return "\n".join(lines)
 
@@ -607,8 +827,27 @@ class FetchError(RuntimeError):
     """akshare 拉取失败。"""
 
 
-def fetch_dataframe(symbol: str, retries: int = 3, verbose: bool = False):
-    """调用 ``stock_xgsglb_em``，带重试与签名兼容。"""
+def resolve_symbol(source: str, symbol: str | None) -> str:
+    """把用户给的 symbol 落到当前数据源支持的值上。
+
+    两个源的写法不同（``全部股票`` / ``全部A股``），这里做兼容映射，
+    避免 ``--source em`` 时还留着同花顺的默认值，反之亦然。
+    """
+    profile = SOURCES[source]
+    if not symbol:
+        return profile["symbol"]
+    if symbol in profile["choices"]:
+        return symbol
+
+    for key, other in SOURCES.items():
+        if key != source and symbol == other["symbol"]:
+            return profile["symbol"]
+
+    return symbol  # 交给接口自己报错，错误信息更原始也更有用
+
+
+def fetch_dataframe(source: str, symbol: str, retries: int = 3, verbose: bool = False):
+    """按数据源调用对应接口，带重试与签名兼容。"""
     try:
         import akshare as ak
     except ImportError as exc:  # pragma: no cover
@@ -616,13 +855,15 @@ def fetch_dataframe(symbol: str, retries: int = 3, verbose: bool = False):
             "未安装 akshare。请先执行：pip install -r requirements.txt"
         ) from exc
 
-    func = getattr(ak, "stock_xgsglb_em", None)
+    profile = SOURCES[source]
+    func_name = profile["func"]
+    func = getattr(ak, func_name, None)
     if func is None:
         raise FetchError(
-            "当前 akshare 版本没有 stock_xgsglb_em（请升级：pip install -U akshare）"
+            f"当前 akshare 版本没有 {func_name}（请升级：pip install -U akshare）"
         )
 
-    # 不同版本签名不同：1.20.x 只有 symbol；旧版本可能还有 market。
+    # 不同版本签名不同：新版只有 symbol；老版本可能还有 market。
     call_variants = (
         lambda: func(symbol=symbol),
         lambda: func(symbol=symbol, market="沪深京"),
@@ -644,18 +885,23 @@ def fetch_dataframe(symbol: str, retries: int = 3, verbose: bool = False):
                 break
             if frame is not None and len(frame) > 0:
                 if verbose:
-                    print(f"[info] 取到 {len(frame)} 行，变体 {index}，尝试 #{attempt}")
+                    print(
+                        f"[info] {profile['label']} · {func_name}(symbol={symbol!r}) "
+                        f"取到 {len(frame)} 行，变体 {index}，尝试 #{attempt}"
+                    )
                 return frame
             last_error = FetchError("接口返回空数据")
             break
 
         if attempt < retries:
-            delay = 3 * attempt
+            # 同花顺对连续请求比较敏感，常表现为 SSL EOF 断连，退避要给足：
+            # 5s → 10s → 20s（最长 30s）
+            delay = min(30, 5 * (2 ** (attempt - 1)))
             if verbose:
                 print(f"[warn] 稍后重试（{delay}s）…", file=sys.stderr)
             time.sleep(delay)
 
-    raise FetchError(f"拉取 stock_xgsglb_em 失败：{last_error}")
+    raise FetchError(f"拉取 {func_name} 失败：{last_error}")
 
 
 def read_csv(path: Path):
@@ -676,15 +922,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         epilog=(
             "示例：\n"
             "  python scripts/gen_ipo_ics.py\n"
+            "  python scripts/gen_ipo_ics.py --source em --symbol 科创板\n"
             "  python scripts/gen_ipo_ics.py --output docs/ipo.ics --future-days 240\n"
             "  python scripts/gen_ipo_ics.py --dump-columns\n"
         ),
     )
     parser.add_argument("--output", type=Path, default=Path("docs/ipo.ics"), help="输出 ICS 路径")
     parser.add_argument(
+        "--source",
+        default=DEFAULT_SOURCE,
+        choices=sorted(SOURCES),
+        help="数据源：ths=同花顺（默认），em=东方财富",
+    )
+    parser.add_argument(
         "--symbol",
-        default="全部股票",
-        help='akshare 的 symbol，可选 全部股票/沪市主板/科创板/深市主板/创业板/北交所',
+        default=None,
+        help="接口的 symbol；不给则用数据源默认值（同花顺=全部A股，东财=全部股票）",
+    )
+    parser.add_argument(
+        "--supplement",
+        default=None,
+        choices=sorted(SOURCES),
+        help="备用数据源：仅补齐主数据源的空字段（如 ths 缺缴款日时用 em 补）",
     )
     parser.add_argument(
         "--kinds",
@@ -722,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tz = load_timezone(args.tz)
     today = datetime.now(tz).date()
+    symbol = resolve_symbol(args.source, args.symbol)
 
     # ---- 取数 ----
     if args.from_csv:
@@ -733,7 +993,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[info] 从 CSV 读取 {len(frame)} 行：{args.from_csv}")
     else:
         try:
-            frame = fetch_dataframe(args.symbol, retries=args.retries, verbose=args.verbose)
+            frame = fetch_dataframe(args.source, symbol, retries=args.retries, verbose=args.verbose)
         except FetchError as exc:
             print(f"[error] {exc}", file=sys.stderr)
             return 1
@@ -742,6 +1002,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     mapping = resolve_columns(columns)
 
     if args.dump_columns:
+        print(f"数据源：{SOURCES[args.source]['label']}（{SOURCES[args.source]['func']}）")
+        print(f"symbol：{symbol}")
+        print()
         print(describe_mapping(columns, mapping))
         return 0
 
@@ -752,7 +1015,30 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # ---- 转换 ----
     rows = frame.to_dict("records")
-    ipos = build_ipos(rows, mapping)
+    ipos = build_ipos(rows, mapping, ref=today)
+
+    # ---- 可选：用备用数据源补齐空字段（失败不影响主流程）----
+    if args.supplement and args.supplement != args.source:
+        try:
+            extra_frame = fetch_dataframe(
+                args.supplement,
+                resolve_symbol(args.supplement, None),
+                retries=max(1, args.retries - 1),
+            )
+            extra_ipos = build_ipos(
+                extra_frame.to_dict("records"),
+                resolve_columns(list(extra_frame.columns)),
+                ref=today,
+            )
+            ipos, patched = supplement_ipos(ipos, extra_ipos)
+            print(
+                f"[info] 已用{SOURCES[args.supplement]['label']}补齐 "
+                f"{patched} 只股票的空字段"
+            )
+        except FetchError as exc:
+            print(f"[warn] 补缺数据源不可用，已跳过：{exc}", file=sys.stderr)
+    elif args.supplement:
+        print("[warn] --supplement 与 --source 相同，已忽略", file=sys.stderr)
 
     window_start = today - timedelta(days=max(args.past_days, 0))
     window_end = today + timedelta(days=max(args.future_days, 0))
@@ -776,7 +1062,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     for event in all_events:
         counts[event.kind] += 1
 
-    print(f"[ok] 数据行 {len(rows)} → 新股 {len(ipos)} 只 → 事件 {len(all_events)} 条")
+    print(
+        f"[ok] 数据源 {SOURCES[args.source]['label']} · 数据行 {len(rows)} → "
+        f"新股 {len(ipos)} 只 → 事件 {len(all_events)} 条"
+    )
     print(
         f"     申购 {counts['subscription']} / 缴款 {counts['payment']} / "
         f"上市 {counts['listing']}（窗口 {window_start} ~ {window_end}）"
