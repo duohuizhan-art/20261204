@@ -4,6 +4,22 @@
 
 数据接口是 AKShare 的 `stock_ipo_ths`（同花顺）；同花顺缺的字段（尤其是缴款日）可以用东方财富 `stock_xgsglb_em` 补齐。GitHub Actions 定时刷新，产物提交到 `docs/ipo.ics`。
 
+## 订阅地址
+
+复制下面任意一条，粘进手机/电脑日历的「添加订阅 → 通过网址添加」：
+
+```
+https://raw.githubusercontent.com/duohuizhan-art/20261204/main/docs/ipo.ics
+```
+
+国内网络访问 `raw.githubusercontent.com` 不稳定时，改用 jsDelivr 镜像（有几分钟到几小时缓存延迟）：
+
+```
+https://cdn.jsdelivr.net/gh/duohuizhan-art/20261204@main/docs/ipo.ics
+```
+
+> 这两个地址同时也是仓库 `docs/ipo.ics` 文件的公开可访问链接——想确认日历是否正常，直接在浏览器打开，能看到 `BEGIN:VCALENDAR ... END:VCALENDAR` 就说明是活的。
+
 ---
 
 ## 特性
@@ -305,11 +321,19 @@ bot 可能推不上去。两种解决：给 `github-actions[bot]` 开 bypass 权
 
 ## 订阅这份日历
 
-推送后，日历文件的 raw 地址形如：
+本仓库的日历地址（repo 名 `20261204`、分支 `main`、文件 `docs/ipo.ics`）：
 
 ```
-https://raw.githubusercontent.com/<用户名>/ashare-ipo-ics/main/docs/ipo.ics
+https://raw.githubusercontent.com/duohuizhan-art/20261204/main/docs/ipo.ics
 ```
+
+镜像地址（国内更稳，CDN 有缓存延迟）：
+
+```
+https://cdn.jsdelivr.net/gh/duohuizhan-art/20261204@main/docs/ipo.ics
+```
+
+> 换个仓库名或分支名，就把 URL 里对应的那一段换掉，路径 `docs/ipo.ics` 不要动。
 
 | 客户端 | 添加方式 |
 |---|---|
