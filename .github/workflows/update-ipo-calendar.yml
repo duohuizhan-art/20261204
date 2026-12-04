@@ -119,6 +119,23 @@ jobs:
       - name: Validate calendar
         run: python scripts/check_ics.py docs/ipo.ics
 
+      # 把订阅地址写进每次运行的摘要，省得去翻文件
+      - name: Show subscription URL
+        run: |
+          {
+            echo "### 打新日历已更新"
+            echo ""
+            echo "**订阅地址（raw）**"
+            echo '```'
+            echo "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/docs/ipo.ics"
+            echo '```'
+            echo "**镜像地址（jsDelivr，国内更稳）**"
+            echo '```'
+            echo "https://cdn.jsdelivr.net/gh/${{ github.repository }}@${{ github.ref_name }}/docs/ipo.ics"
+            echo '```'
+            echo "事件统计见上一步 Validate calendar 的输出。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload debug artifacts
         if: always()
         uses: actions/upload-artifact@v4
