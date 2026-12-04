@@ -101,6 +101,22 @@ function Invoke-GitHubRequest {
     }
 }
 
+function Get-GitBlobSha {
+    <# 计算 git blob 的 SHA1。GitHub contents API 返回的 sha 就是这个值，
+       两者相等即表示文件内容未变化，可以直接跳过，避免产生空提交。 #>
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    $header = [Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)`0")
+    $buffer = New-Object byte[] ($header.Length + $Bytes.Length)
+    [Array]::Copy($header, 0, $buffer, 0, $header.Length)
+    [Array]::Copy($Bytes, 0, $buffer, $header.Length, $Bytes.Length)
+    $sha1 = [Security.Cryptography.SHA1]::Create()
+    try {
+        return ([BitConverter]::ToString($sha1.ComputeHash($buffer)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha1.Dispose()
+    }
+}
+
 Write-Host "目标仓库：$Owner/$Repo（分支 $Branch）" -ForegroundColor Cyan
 Write-Host "源目录  ：$SourceDir`n" -ForegroundColor Cyan
 
@@ -115,6 +131,7 @@ try {
 }
 
 $ok = 0
+$same = 0
 $failed = @()
 
 foreach ($rel in $Files) {
@@ -126,20 +143,30 @@ foreach ($rel in $Files) {
     }
 
     $bytes = [IO.File]::ReadAllBytes($full)
+
+    # 已存在则先取远端 sha：既用于更新，也用于判断内容是否真的变了
+    $uri = "https://api.github.com/repos/$Owner/$Repo/contents/$rel"
+    $remoteSha = $null
+    try {
+        $existing = Invoke-GitHubRequest -Method GET -Uri "$uri`?ref=$Branch"
+        if ($existing -and $existing.sha) { $remoteSha = $existing.sha }
+    } catch {
+        # 404 = 文件还没传过；空仓库取 ref 也会失败，都属正常，继续
+    }
+
+    $localSha = Get-GitBlobSha -Bytes $bytes
+    if ($remoteSha -and $remoteSha -eq $localSha) {
+        Write-Host ("[same] {0,-45} 未变更，跳过" -f $rel) -ForegroundColor DarkGray
+        $same++
+        continue
+    }
+
     $body = @{
         message = "$Message :: $rel"
         content = [Convert]::ToBase64String($bytes)
         branch  = $Branch
     }
-
-    # 已存在则要先取 sha 才能更新
-    $uri = "https://api.github.com/repos/$Owner/$Repo/contents/$rel"
-    try {
-        $existing = Invoke-GitHubRequest -Method GET -Uri "$uri`?ref=$Branch"
-        if ($existing -and $existing.sha) { $body['sha'] = $existing.sha }
-    } catch {
-        # 404 = 文件还没传过；空仓库取 ref 也会失败，都属正常，继续
-    }
+    if ($remoteSha) { $body['sha'] = $remoteSha }
 
     try {
         $result = Invoke-GitHubRequest -Method PUT -Uri $uri -Body $body
@@ -167,7 +194,7 @@ foreach ($rel in $Files) {
 }
 
 Write-Host ""
-Write-Host ("上传完成：成功 {0} 个，失败 {1} 个" -f $ok, $failed.Count) -ForegroundColor Cyan
+Write-Host ("上传完成：更新 {0} 个，跳过 {1} 个（内容未变更），失败 {2} 个" -f $ok, $same, $failed.Count) -ForegroundColor Cyan
 if ($failed.Count -gt 0) {
     Write-Host ("失败列表：`n  " + ($failed -join "`n  ")) -ForegroundColor Red
 }
