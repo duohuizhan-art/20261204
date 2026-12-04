@@ -115,7 +115,9 @@ def main(argv: list[str]) -> int:
                 kinds[label] += 1
 
     print(f"文件：{path}（{len(raw):,} 字节，{len(events)} 个事件）")
-    print(f"事件构成：申购 {kinds['申购']} / 缴款 {kinds['缴款']} / 上市 {kinds['上市']}")
+    # 只列出实际出现的事件类型，避免默认只开申购时印出「缴款 0 / 上市 0」
+    present = [(label, kinds[label]) for label in ("申购", "缴款", "上市") if kinds[label]]
+    print("事件构成：" + (" / ".join(f"{label} {count}" for label, count in present) or "无"))
 
     if problems:
         print("\n校验未通过：", file=sys.stderr)
