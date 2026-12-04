@@ -1,0 +1,129 @@
+name: Update IPO Calendar
+
+# 定时更新 A 股打新日历，并把 docs/ipo.ics 提交回仓库。
+# 注意：GitHub Actions 的 cron 一律按 UTC 解释，下面已换算好北京时间。
+
+on:
+  schedule:
+    # 08:30 北京时间（UTC 00:30）：早盘前刷新
+    - cron: "30 0 * * *"
+    # 16:30 北京时间（UTC 08:30）：收盘后东财更新数据
+    - cron: "30 8 * * *"
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "akshare stock_xgsglb_em 的 symbol"
+        required: false
+        default: "全部股票"
+        type: choice
+        options:
+          - 全部股票
+          - 沪市主板
+          - 科创板
+          - 深市主板
+          - 创业板
+          - 北交所
+      future_days:
+        description: "向后保留天数"
+        required: false
+        default: "180"
+  push:
+    branches: [main, master]
+    paths:
+      - "scripts/**"
+      - ".github/workflows/update-ipo-calendar.yml"
+      - "requirements.txt"
+
+# 需要写权限才能把生成结果提交回仓库
+permissions:
+  contents: write
+
+# 避免两次定时任务/手动触发互相踩踏
+concurrency:
+  group: update-ipo-calendar
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 东财接口偶发超时/限流，这里做指数退避重试
+      - name: Generate calendar
+        env:
+          SYMBOL: ${{ github.event.inputs.symbol || '全部股票' }}
+          FUTURE_DAYS: ${{ github.event.inputs.future_days || '180' }}
+        run: |
+          set -u
+          ok=0
+          for attempt in 1 2 3 4; do
+            echo "::group::第 $attempt 次尝试（symbol=$SYMBOL, future_days=$FUTURE_DAYS）"
+            if python scripts/gen_ipo_ics.py \
+                 --symbol "$SYMBOL" \
+                 --future-days "$FUTURE_DAYS" \
+                 --output docs/ipo.ics \
+                 --save-csv artifacts/raw_ipo.csv \
+                 --verbose; then
+              ok=1
+              echo "::endgroup::"
+              break
+            fi
+            echo "::endgroup::"
+            delay=$((attempt * 20))
+            echo "第 $attempt 次失败，${delay}s 后重试…"
+            sleep "$delay" || true
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::生成失败，已重试 4 次，请查看上方日志与 raw_ipo.csv 工件"
+            exit 1
+          fi
+
+      # 防止生成出结构损坏的 ICS（缺时区、未闭合、行超长等）
+      - name: Validate calendar
+        run: python scripts/check_ics.py docs/ipo.ics
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipo-raw-data
+          path: |
+            docs/ipo.ics
+            artifacts/raw_ipo.csv
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/ipo.ics
+          if git diff --cached --quiet; then
+            echo "日历内容无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore(ipo): 更新打新日历 $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git push
