@@ -65,6 +65,8 @@ ashare-ipo-ics/
 │   └── renamed_columns.csv           # 列名变化兼容性测试样例
 ├── docs/
 │   └── ipo.ics                       # 产物（脚本生成，需要提交）
+├── tools/
+│   └── upload_to_github.ps1          # 用 API 推送，无需安装 git
 ├── requirements.txt
 ├── .gitignore
 └── README.md
@@ -308,6 +310,21 @@ python scripts/check_ics.py tests/compat.ics
 ```
 
 `tests/renamed_columns.csv` 故意用了 `证券代码` `中签公布日期` `网上-发行数量` `网上-顶格所需资金` 这些名字，并且**没有缴款列**。预期输出 7 条事件（申购 3 / 缴款 2 / 上市 2）——缴款 2 条正是从 `中签公布日期` 回退来的。
+
+---
+
+## 维护：改完代码怎么推上去
+
+本机没装 git 也能推，用 `tools/upload_to_github.ps1`（走 GitHub Contents API，幂等，可反复跑）：
+
+```powershell
+cd ashare-ipo-ics
+.\tools\upload_to_github.ps1 -Token "ghp_xxxxxxxx"
+```
+
+令牌需要 `repo` + `workflow` 两个 scope（后者用于改 `.github/workflows/*`）。详细说明、参数、以及两个 PowerShell 5.1 的坑（`.ps1` 必须带 UTF-8 BOM、`$PSScriptRoot` 取不到）见 [tools/README.md](tools/README.md)。
+
+推完 `scripts/**` 会触发 workflow 自动跑一次，用新代码重新生成并提交 `docs/ipo.ics`。
 
 ---
 
