@@ -11,18 +11,27 @@ on:
     - cron: "30 8 * * *"
   workflow_dispatch:
     inputs:
-      symbol:
-        description: "akshare stock_xgsglb_em 的 symbol"
+      source:
+        description: "主数据源"
         required: false
-        default: "全部股票"
+        default: "ths"
         type: choice
         options:
-          - 全部股票
-          - 沪市主板
-          - 科创板
-          - 深市主板
-          - 创业板
-          - 北交所
+          - ths
+          - em
+      supplement:
+        description: "备用数据源（只补空字段；none=关闭）"
+        required: false
+        default: "em"
+        type: choice
+        options:
+          - em
+          - ths
+          - none
+      symbol:
+        description: "接口 symbol（留空=按数据源取默认值）"
+        required: false
+        default: ""
       future_days:
         description: "向后保留天数"
         required: false
@@ -71,22 +80,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 东财接口偶发超时/限流，这里做指数退避重试
+      # 同花顺是主数据源；东财只用来补同花顺的空字段（如缺失的缴款日）
+      # 接口偶发超时/限流，这里做指数退避重试
       - name: Generate calendar
         env:
-          SYMBOL: ${{ github.event.inputs.symbol || '全部股票' }}
+          SOURCE: ${{ github.event.inputs.source || 'ths' }}
+          SUPPLEMENT: ${{ github.event.inputs.supplement || 'em' }}
+          SYMBOL: ${{ github.event.inputs.symbol || '' }}
           FUTURE_DAYS: ${{ github.event.inputs.future_days || '180' }}
         run: |
           set -u
+          opts=(--source "$SOURCE" --future-days "$FUTURE_DAYS"
+                --output docs/ipo.ics --save-csv artifacts/raw_ipo.csv --verbose)
+          if [ -n "$SYMBOL" ]; then opts+=(--symbol "$SYMBOL"); fi
+          if [ "$SUPPLEMENT" != "none" ] && [ "$SUPPLEMENT" != "$SOURCE" ]; then
+            opts+=(--supplement "$SUPPLEMENT")
+          fi
+
           ok=0
           for attempt in 1 2 3 4; do
-            echo "::group::第 $attempt 次尝试（symbol=$SYMBOL, future_days=$FUTURE_DAYS）"
-            if python scripts/gen_ipo_ics.py \
-                 --symbol "$SYMBOL" \
-                 --future-days "$FUTURE_DAYS" \
-                 --output docs/ipo.ics \
-                 --save-csv artifacts/raw_ipo.csv \
-                 --verbose; then
+            echo "::group::第 $attempt 次尝试（source=$SOURCE, supplement=$SUPPLEMENT）"
+            if python scripts/gen_ipo_ics.py "${opts[@]}"; then
               ok=1
               echo "::endgroup::"
               break
